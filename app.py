@@ -3,12 +3,18 @@ import sqlite3
 import csv
 from io import StringIO
 import datetime
+import os
+from pathlib import Path
+from abc_logic import init_abc, abc_rows, plan, convenience, DEMO, PREFERENCE, candidates
+
+DB = Path(os.environ.get("WAREHOUSE_DB", str(Path(__file__).with_name("warehouse.db"))))
+DB.parent.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
-app.secret_key = 'he_thong_kho_demo_super_secret_key' # Bắt buộc phải có secret_key để dùng flash
+app.secret_key = os.environ.get('SECRET_KEY', 'he_thong_kho_demo_super_secret_key')
 
 def init_db():
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     
     c.execute('''CREATE TABLE IF NOT EXISTS Users (id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, role TEXT, is_active INTEGER DEFAULT 1)''')
@@ -31,7 +37,8 @@ def init_db():
                 )''')
     
     c.execute("SELECT COUNT(*) FROM WarehouseMap")
-    if c.fetchone()[0] == 0:
+    fresh = c.fetchone()[0] == 0
+    if fresh:
         for z in ['A', 'B', 'C', 'D']:
             for r in [1, 2]:
                 for s in ['Trên', 'Dưới']:
@@ -39,20 +46,19 @@ def init_db():
                         slot_code = f"{z}-{r}-{s}-{p}"
                         c.execute("INSERT INTO WarehouseMap (slot_code, zone, row_num, shelf, pos) VALUES (?, ?, ?, ?, ?)", (slot_code, z, r, s, p))
         
-        try:
-            c.execute("INSERT INTO Users (username, password, role, is_active) VALUES ('congnhan1', '123456', 'Worker', 1)")
-            c.execute("INSERT INTO Users (username, password, role, is_active) VALUES ('quanly1', '123456', 'Manager', 1)")
-            
-            c.execute("INSERT INTO Inventory (item_code, item_name, quantity) VALUES ('SP-BAN-1', 'Bàn Làm Việc', 15)")
-            c.execute("INSERT INTO Inventory (item_code, item_name, quantity) VALUES ('SP-GHEGO-2', 'Ghế Xoay', 5)")
-            c.execute("INSERT INTO Inventory (item_code, item_name, quantity) VALUES ('SP-GHEGO-1', 'Ghế Gỗ Cao Cấp', 1)")
-            
-            for i in range(1, 11): c.execute(f"UPDATE WarehouseMap SET item_code='SP-BAN-1' WHERE slot_code='C-1-Trên-{i}'")
-            for i in range(1, 6): c.execute(f"UPDATE WarehouseMap SET item_code='SP-BAN-1' WHERE slot_code='C-1-Dưới-{i}'")
-            for i in range(1, 6): c.execute(f"UPDATE WarehouseMap SET item_code='SP-GHEGO-2' WHERE slot_code='B-2-Dưới-{i}'")
-            c.execute("UPDATE WarehouseMap SET item_code='SP-GHEGO-1' WHERE slot_code='A-1-Trên-1'")
-            
-        except sqlite3.IntegrityError: pass 
+        c.execute("INSERT OR IGNORE INTO Users (username, password, role, is_active) VALUES ('congnhan1', '123456', 'Worker', 1)")
+        c.execute("INSERT OR IGNORE INTO Users (username, password, role, is_active) VALUES ('quanly1', '123456', 'Manager', 1)")
+        
+        c.execute("INSERT OR IGNORE INTO Inventory (item_code, item_name, quantity) VALUES ('SP-BAN-1', 'Bàn Làm Việc', 15)")
+        c.execute("INSERT OR IGNORE INTO Inventory (item_code, item_name, quantity) VALUES ('SP-GHEGO-2', 'Ghế Xoay', 5)")
+        c.execute("INSERT OR IGNORE INTO Inventory (item_code, item_name, quantity) VALUES ('SP-GHEGO-1', 'Ghế Gỗ Cao Cấp', 1)")
+        
+        for i in range(1, 11): c.execute(f"UPDATE WarehouseMap SET item_code='SP-BAN-1' WHERE slot_code='C-1-Trên-{i}'")
+        for i in range(1, 6): c.execute(f"UPDATE WarehouseMap SET item_code='SP-BAN-1' WHERE slot_code='C-1-Dưới-{i}'")
+        for i in range(1, 6): c.execute(f"UPDATE WarehouseMap SET item_code='SP-GHEGO-2' WHERE slot_code='B-2-Dưới-{i}'")
+        c.execute("UPDATE WarehouseMap SET item_code='SP-GHEGO-1' WHERE slot_code='A-1-Trên-1'")
+        
+    init_abc(c, fresh)
     conn.commit()
     conn.close()
 
@@ -65,7 +71,7 @@ def login():
     if request.method == 'POST':
         username = request.form['username']
         password = request.form['password']
-        conn = sqlite3.connect('warehouse.db')
+        conn = sqlite3.connect(DB)
         c = conn.cursor()
         c.execute("SELECT role, is_active FROM Users WHERE username=? AND password=?", (username, password))
         result = c.fetchone()
@@ -77,60 +83,48 @@ def login():
         else: error = "Sai tài khoản hoặc mật khẩu!"
     return render_template('login.html', error=error)
 
+@app.route('/settings')
+def settings():
+    return dashboard_context('settings.html')
+
 @app.route('/dashboard', methods=['GET', 'POST'])
 def dashboard():
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     
     if request.method == 'POST':
-        worker_id = request.form['worker_id']
-        item_code = request.form['item_code']
-        quantity = int(request.form['quantity'])
-        task_type = request.form['task_type'] 
-        
-        # LOGIC 1: Chặn Số lượng <= 0
-        if quantity <= 0:
-            flash("Lỗi: Số lượng yêu cầu phải lớn hơn 0!", "danger")
+        try:
+            worker_id=request.form.get('worker_id','').strip()
+            item_code=request.form.get('item_code','').strip()
+            quantity=int(request.form.get('quantity','0'))
+            task_type=request.form.get('task_type')
+            if not worker_id or task_type not in ('Nhập','Xuất') or not 1<=quantity<=160:
+                raise ValueError('Lệnh hoặc số lượng không hợp lệ.')
+            c.execute('BEGIN IMMEDIATE')
+            result=plan(c,item_code,task_type,quantity)
+            if 'error' in result: raise ValueError(result['error'])
+            codes=[x['code'] for x in result['slots']]
+            if request.form.get('confirmed_slots','') != '|'.join(codes):
+                raise ValueError('Vui lòng xem và xác nhận lại gợi ý vị trí (có thể kho đã thay đổi).')
+            now_str=datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            c.execute("INSERT INTO Tasks (worker_id,item_code,quantity,scanned_qty,task_type,target_slot,status,created_at) VALUES (?,?,?,0,?,?,'Pending',?)",(worker_id,item_code,quantity,task_type,', '.join(codes),now_str))
+            task_id=c.lastrowid
+            c.executemany('INSERT INTO TaskSlots(task_id,seq,slot_code) VALUES (?,?,?)',[(task_id,i,code) for i,code in enumerate(codes)])
+            conn.commit()
+            flash(f'Đã xác nhận và gửi lệnh {task_type} {quantity} sản phẩm {item_code} xuống PDA. Ô đầu: {codes[0]}','success')
+        except (ValueError,sqlite3.IntegrityError) as e:
+            conn.rollback(); flash(str(e),'warning')
+        finally:
             conn.close()
-            return redirect('/dashboard')
-
-        # LOGIC 2: Kiểm tra hàng đã khai báo chưa
-        c.execute("SELECT quantity FROM Inventory WHERE item_code = ?", (item_code,))
-        inv_item = c.fetchone()
-        
-        if not inv_item:
-            flash(f"Lỗi: Mã hàng '{item_code}' chưa được khai báo! Hãy thêm ở mục Tồn Kho trước.", "danger")
-            conn.close()
-            return redirect('/dashboard')
-            
-        current_stock = inv_item[0]
-        
-        # LOGIC 3: Xuất lố số tồn
-        if task_type == 'Xuất' and quantity > current_stock:
-            flash(f"Lỗi thiếu hàng: Không thể xuất {quantity} cái. Kho hiện chỉ còn {current_stock} cái '{item_code}'.", "warning")
-            conn.close()
-            return redirect('/dashboard')
-            
-        # LOGIC 4: Nhập lố chỗ trống của kho
-        if task_type == 'Nhập':
-            c.execute("SELECT COUNT(*) FROM WarehouseMap WHERE item_code IS NULL")
-            empty_slots = c.fetchone()[0]
-            if quantity > empty_slots:
-                flash(f"Lỗi sức chứa: Kho hiện tại chỉ còn {empty_slots} vị trí trống. Không thể chứa thêm {quantity} sản phẩm!", "warning")
-                conn.close()
-                return redirect('/dashboard')
-
-        # Đã qua hết các vòng kiểm tra an toàn -> Tạo Lệnh
-        now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        c.execute("""
-            INSERT INTO Tasks (worker_id, item_code, quantity, scanned_qty, task_type, target_slot, status, created_at) 
-            VALUES (?, ?, ?, 0, ?, 'Tự động phân bổ', 'Pending', ?)
-        """, (worker_id, item_code, quantity, task_type, now_str))
-        conn.commit()
-        flash(f"Thành công: Đã gửi lệnh {task_type} {quantity} sản phẩm '{item_code}' xuống PDA!", "success")
         return redirect('/dashboard')
 
-    # Code hiển thị Dashboard phía dưới giữ nguyên
+    conn.close()
+    return dashboard_context('dashboard.html')
+
+def dashboard_context(template):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute('BEGIN')
     c.execute("SELECT status, COUNT(*) FROM Tasks GROUP BY status")
     stats = dict(c.fetchall())
     completed, pending = stats.get('Completed', 0), stats.get('Pending', 0)
@@ -159,91 +153,130 @@ def dashboard():
     for z in ['A', 'B', 'C', 'D']:
         if z not in zone_stats: zone_stats[z] = 0
 
-    c.execute("SELECT slot_code, item_code, zone, row_num, shelf, pos FROM WarehouseMap")
+    c.execute("SELECT slot_code, item_code, zone, row_num, shelf, pos, blocked FROM WarehouseMap ORDER BY zone,row_num,CASE shelf WHEN 'Trên' THEN 0 ELSE 1 END,pos")
     map_raw = c.fetchall()
+    c.execute("SELECT slot_code FROM TaskSlots WHERE done=0")
+    reserved = {r[0] for r in c.fetchall()}
+    abc, total_picks = abc_rows(c)
+    abc_by_code = {r["code"]:r for r in abc}
+    for r in abc: r["current"] = [m[0] for m in map_raw if m[1]==r["code"]]
+    c.execute("SELECT period FROM ABCMeta WHERE id=1")
+    period = c.fetchone()[0]
+    summary = {k: {"count":sum(r["cls"]==k for r in abc),"picks":sum((r["picks"] or 0) for r in abc if r["cls"]==k)} for k in ("A","B","C","—")}
     map_data = {}
     for row in map_raw:
         z, r, s = row[2], row[3], row[4]
         if z not in map_data: map_data[z] = {}
         if r not in map_data[z]: map_data[z][r] = {}
         if s not in map_data[z][r]: map_data[z][r][s] = []
-        map_data[z][r][s].append({'code': row[0], 'item': row[1], 'pos': row[5]})
+        map_data[z][r][s].append({'code': row[0], 'item': row[1], 'pos': row[5], 'level':convenience(r,s), 'reserved': row[0] in reserved, 'blocked': row[6], 'cls':abc_by_code.get(row[1],{}).get('cls','—')})
 
     conn.close()
-    return render_template('dashboard.html', completed=completed, pending=pending, tasks=tasks, users=users, inventories=inventories, map_data=map_data, zone_stats=zone_stats)
+    return render_template(template, live=request.args.get('live') == '1', completed=completed, pending=pending, tasks=tasks, users=users, inventories=inventories, map_data=map_data, zone_stats=zone_stats, abc=abc, abc_by_code=abc_by_code, total_picks=total_picks, period=period, summary=summary, preferences=PREFERENCE)
 
 # ... (Toàn bộ các hàm scanner, api_confirm, reset, manage_inventory, export, ... giữ nguyên như file cũ của em) ...
 
+@app.route('/api/abc/plan')
+def api_plan():
+    try:
+        qty=int(request.args.get('quantity','1'))
+        kind=request.args.get('task_type','Nhập')
+        if kind not in ('Nhập','Xuất') or not 1<=qty<=160: raise ValueError()
+    except ValueError:
+        return jsonify(error='Số lượng hoặc loại lệnh không hợp lệ.'),400
+    with sqlite3.connect(DB) as conn:
+        return jsonify(plan(conn.cursor(),request.args.get('item_code','').strip(),kind,qty))
+
+@app.route('/abc/update', methods=['POST'])
+def update_abc():
+    with sqlite3.connect(DB) as conn:
+        c=conn.cursor()
+        c.execute('SELECT item_code FROM Inventory')
+        codes=[r[0] for r in c.fetchall()]
+        try:
+            values=[]
+            for code in codes:
+                if 'pick_'+code not in request.form:
+                    continue
+                raw=request.form['pick_'+code].strip()
+                n=int(raw) if raw else None
+                if n is not None and not 0<=n<=10000000: raise ValueError()
+                values.append((code,n))
+            c.executemany('INSERT OR REPLACE INTO ABCPicking VALUES (?,?)',values)
+            c.execute('UPDATE ABCMeta SET period=? WHERE id=1',(request.form.get('period','').strip()[:100] or 'Kỳ minh họa 30 ngày',))
+            flash('Đã lưu dữ liệu và cập nhật phân nhóm ABC.','success')
+        except ValueError:
+            flash('Tần suất picking phải là số nguyên không âm hoặc để trống nếu thiếu lịch sử.','danger')
+    return redirect('/settings')
+
+def next_task(c):
+    c.execute("SELECT t.id,t.item_code,i.item_name,t.quantity,t.scanned_qty,t.task_type FROM Tasks t LEFT JOIN Inventory i ON t.item_code=i.item_code WHERE t.status='Pending' ORDER BY t.id LIMIT 1")
+    task=c.fetchone()
+    if not task: return None,None
+    c.execute('SELECT slot_code FROM TaskSlots WHERE task_id=? AND done=0 ORDER BY seq LIMIT 1',(task[0],))
+    slot=c.fetchone()
+    # Lệnh cũ từ phiên bản trước không có giữ chỗ: dùng quy tắc gợi ý hiện hành.
+    if not slot:
+        result=plan(c,task[1],task[5],1)
+        return task, (result.get('slots') or [{}])[0].get('code')
+    return task,slot[0]
+
+def scanner_context():
+    with sqlite3.connect(DB) as conn:
+        c=conn.cursor(); c.execute('BEGIN'); task,loc=next_task(c)
+        rows,_=abc_rows(c); by_code={r['code']:r['cls'] for r in rows}
+        c.execute("SELECT item_code FROM Tasks WHERE status='Completed' ORDER BY id DESC LIMIT 3")
+        history_tasks=[r[0] for r in c.fetchall()]
+        info=dict(id=task[0] if task else None, code=task[1] if task else 'HẾT LỆNH', name=task[2] if task else '', quantity=task[3] if task else 0,scanned_qty=task[4] if task else 0,task_type=task[5] if task else 'Xuất',location=loc or ('KHÔNG TÌM THẤY' if task else 'Chờ lệnh mới'),cls=by_code.get(task[1],'—') if task else '—',ready=bool(task and loc))
+    return info, history_tasks
+
 @app.route('/scanner')
 def scanner():
-    conn = sqlite3.connect('warehouse.db')
-    c = conn.cursor()
-    c.execute('''
-        SELECT t.item_code, i.item_name, t.quantity, t.scanned_qty, t.task_type 
-        FROM Tasks t LEFT JOIN Inventory i ON t.item_code = i.item_code WHERE t.status='Pending' LIMIT 1
-    ''')
-    task = c.fetchone()
-    
-    expected_loc = "Chờ lệnh mới"
-    if task:
-        item_code, task_type = task[0], task[4]
-        if task_type == 'Nhập':
-            c.execute("SELECT slot_code FROM WarehouseMap WHERE item_code IS NULL ORDER BY zone, row_num, shelf, pos LIMIT 1")
-        else:
-            c.execute("SELECT slot_code FROM WarehouseMap WHERE item_code = ? LIMIT 1", (item_code,))
-        res = c.fetchone()
-        expected_loc = res[0] if res else ("KHO ĐẦY" if task_type == 'Nhập' else "LỖI KHO / THIẾU HÀNG")
-    
-    c.execute("SELECT item_code FROM Tasks WHERE status='Completed' ORDER BY id DESC LIMIT 3")
-    history_tasks = [row[0] for row in c.fetchall()]
-    conn.close()
-    
-    task_info = {
-        'code': task[0] if task else "HẾT LỆNH", 'name': task[1] if task and task[1] else "",
-        'quantity': task[2] if task else 0, 'scanned_qty': task[3] if task else 0,
-        'task_type': task[4] if task else "Xuất", 'location': expected_loc
-    }
-    return render_template('scanner.html', task=task_info, history_tasks=history_tasks)
+    info, history_tasks = scanner_context()
+    return render_template('scanner.html',task=info,history_tasks=history_tasks)
 
-@app.route('/api/confirm', methods=['POST'])
+@app.route('/api/scanner/state')
+def scanner_state():
+    info, _ = scanner_context()
+    response = jsonify(info)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+@app.route('/api/confirm',methods=['POST'])
 def api_confirm():
-    data = request.get_json()
-    scanned_code = data.get('item_code')
-    scanned_slot = data.get('slot_code')
-    
-    conn = sqlite3.connect('warehouse.db')
-    c = conn.cursor()
-    c.execute("SELECT id, quantity, scanned_qty, task_type FROM Tasks WHERE item_code=? AND status='Pending' LIMIT 1", (scanned_code,))
-    task = c.fetchone()
-    
-    if task:
-        task_id, target_qty, current_scanned, task_type = task[0], task[1], task[2], task[3]
-        new_scanned = current_scanned + 1
-        now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        
-        if task_type == 'Xuất':
-            c.execute("UPDATE Inventory SET quantity = quantity - 1 WHERE item_code=? AND quantity >= 1", (scanned_code,))
-            c.execute("UPDATE WarehouseMap SET item_code = NULL WHERE slot_code=?", (scanned_slot,))
+    data=request.get_json(silent=True) or {}
+    with sqlite3.connect(DB) as conn:
+        c=conn.cursor(); c.execute('BEGIN IMMEDIATE')
+        task,loc=next_task(c)
+        if not task or not loc or data.get('task_id')!=task[0] or data.get('item_code')!=task[1] or data.get('slot_code')!=loc:
+            return jsonify(status='error',message='Lệnh, mã hàng hoặc tọa độ không khớp; hãy tải lại PDA.'),409
+        tid,code,_,qty,scanned,kind=task
+        c.execute('SELECT item_code,blocked FROM WarehouseMap WHERE slot_code=?',(loc,))
+        row=c.fetchone()
+        if not row or row[1] or (kind=='Nhập' and row[0] is not None) or (kind=='Xuất' and row[0]!=code):
+            return jsonify(status='error',message='Ô đã thay đổi hoặc không còn hợp lệ.'),409
+        if kind=='Xuất':
+            c.execute('UPDATE Inventory SET quantity=quantity-1 WHERE item_code=? AND quantity>0',(code,))
+            if c.rowcount!=1: return jsonify(status='error',message='Không đủ tồn kho.'),409
+            c.execute('UPDATE WarehouseMap SET item_code=NULL WHERE slot_code=?',(loc,))
         else:
-            c.execute("UPDATE Inventory SET quantity = quantity + 1 WHERE item_code=?", (scanned_code,))
-            c.execute("UPDATE WarehouseMap SET item_code = ? WHERE slot_code=?", (scanned_code, scanned_slot))
-            
-        if new_scanned >= target_qty:
-            c.execute("UPDATE Tasks SET scanned_qty=?, status='Completed', completed_at=? WHERE id=?", (new_scanned, now_str, task_id))
-        else:
-            c.execute("UPDATE Tasks SET scanned_qty=? WHERE id=?", (new_scanned, task_id))
-            
-        conn.commit()
-        conn.close()
-        return jsonify({"status": "success", "message": f"Thành công 1 SP ({new_scanned}/{target_qty})!"})
-    else:
-        conn.close()
-        return jsonify({"status": "error", "message": "Lỗi lệnh chờ!"})
+            c.execute('UPDATE Inventory SET quantity=quantity+1 WHERE item_code=?',(code,))
+            c.execute('UPDATE WarehouseMap SET item_code=? WHERE slot_code=?',(code,loc))
+        now=datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        c.execute('UPDATE TaskSlots SET done=1 WHERE task_id=? AND slot_code=? AND done=0',(tid,loc))
+        c.execute('INSERT INTO MovementLog(task_id,item_code,slot_code,task_type,confirmed_at) VALUES (?,?,?,?,?)',(tid,code,loc,kind,now))
+        n=scanned+1
+        if n>=qty:
+            c.execute("UPDATE Tasks SET scanned_qty=?,status='Completed',completed_at=? WHERE id=?",(n,now,tid))
+        else: c.execute('UPDATE Tasks SET scanned_qty=? WHERE id=?',(n,tid))
+        return jsonify(status='success',message=f'Thành công 1 SP ({n}/{qty})!')
 
 @app.route('/reset')
 def reset_db():
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
+    for table in ("TaskSlots","ABCPicking","ABCMeta","MovementLog"):
+        c.execute(f"DROP TABLE IF EXISTS {table}")
     c.execute("DROP TABLE IF EXISTS WarehouseMap")
     c.execute("DROP TABLE IF EXISTS Tasks")
     c.execute("DROP TABLE IF EXISTS Inventory")
@@ -256,7 +289,7 @@ def reset_db():
 def manage_inventory():
     item_code = request.form['item_code']
     item_name = request.form['item_name']
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     try:
         c.execute("INSERT INTO Inventory (item_code, item_name, quantity) VALUES (?, ?, 0)", (item_code, item_name))
@@ -271,7 +304,7 @@ def add_user():
     username = request.form['username']
     password = request.form['password']
     role = request.form['role']
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     try:
         c.execute("INSERT INTO Users (username, password, role, is_active) VALUES (?, ?, ?, 1)", (username, password, role))
@@ -282,7 +315,7 @@ def add_user():
 
 @app.route('/admin/toggle_user/<int:user_id>')
 def toggle_user(user_id):
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     c.execute("UPDATE Users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id=?", (user_id,))
     conn.commit()
@@ -291,7 +324,7 @@ def toggle_user(user_id):
 
 @app.route('/export')
 def export_csv():
-    conn = sqlite3.connect('warehouse.db')
+    conn = sqlite3.connect(DB)
     c = conn.cursor()
     c.execute("SELECT id, worker_id, item_code, quantity, task_type, status, created_at, completed_at FROM Tasks ORDER BY id DESC")
     tasks = c.fetchall()
@@ -308,4 +341,4 @@ def export_csv():
     return Response(si.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=Lich_Su_Cong_Viec.csv"})
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')), debug=False)
