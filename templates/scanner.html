@@ -24,6 +24,8 @@
     </nav>
 
     <div class="container">
+        <div class="d-flex justify-content-between mb-2"><a class="btn btn-sm btn-outline-secondary" href="/">Đăng xuất</a><a class="btn btn-sm btn-outline-primary" href="/scanner">Cập nhật lệnh</a></div>
+        <div id="scannerSync" class="small text-end text-success mb-2">● Tự động cập nhật · 5 giây</div>
         <!-- TIẾN ĐỘ TỔNG -->
         <div class="d-flex justify-content-between small fw-bold text-muted mb-1">
             <span>Tiến độ Lệnh:</span>
@@ -38,7 +40,7 @@
         <div class="card shadow-sm mb-3 border-0">
             <div class="card-body p-2">
                 <div class="d-flex justify-content-between align-items-center mb-2">
-                    <span class="badge bg-dark">Lệnh: {{ task.task_type }}</span>
+                    <span class="badge bg-dark">Lệnh: {{ task.task_type }}</span><span class="badge bg-success">ABC {{ task.cls }}</span>
                     {% if task.code == "HẾT LỆNH" %}
                         <span class="badge bg-secondary">Hoàn tất</span>
                     {% else %}
@@ -50,7 +52,7 @@
                 <div id="step1Box" class="step-box step-active mb-2 text-center">
                     <span class="badge bg-primary mb-1">BƯỚC 1: QUÉT TỌA ĐỘ</span>
                     <h5 class="fw-bold text-primary mb-0" id="expectedLocation">{{ task.location }}</h5>
-                    <small class="text-muted">Hãy đi đến kệ này và quét mã QR dán trên kệ</small>
+                    <small class="text-muted">{% if task.task_type == "Nhập" %}Ô nhập đã được điều phối cấp; quét QR tại kệ{% else %}Ô đang lưu hàng; quét QR tại kệ{% endif %}</small>
                 </div>
 
                 <!-- Box Bước 2: Quét Sản Phẩm -->
@@ -82,17 +84,20 @@
         const expectedItem = document.getElementById("expectedItem").innerText;
         
         // Trạng thái quét: 1 = Đang chờ quét Vị trí | 2 = Đang chờ quét Hàng
-        let currentStep = (expectedLoc !== "Chờ lệnh mới" && expectedLoc !== "KHO ĐẦY" && expectedLoc !== "KHÔNG TÌM THẤY" && expectedItem !== "HẾT LỆNH") ? 1 : 0;
-        let isProcessing = false; 
+        let currentStep = {{ 1 if task.ready else 0 }};
+        let isProcessing = false;
+        let enteringManually = false; 
 
         if(currentStep === 0) {
             document.getElementById("step1Box").className = "step-box step-done mb-2 text-center";
             document.getElementById("result").innerText = "KHÔNG CÓ LỆNH HOẶC LỖI KHO";
         }
 
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const AudioClass = window.AudioContext || window.webkitAudioContext;
+        const audioCtx = AudioClass ? new AudioClass() : null;
         function playBeep(isSuccess) {
             if (!audioCtx) return;
+            audioCtx.resume().catch(()=>{});
             const oscillator = audioCtx.createOscillator();
             const gainNode = audioCtx.createGain();
             oscillator.connect(gainNode); gainNode.connect(audioCtx.destination);
@@ -112,7 +117,9 @@
 
         function manualEntry() {
             let promptText = currentStep === 1 ? "Nhập mã TỌA ĐỘ KỆ:" : "Nhập mã SẢN PHẨM:";
+            enteringManually = true;
             let code = prompt(promptText);
+            enteringManually = false;
             if(code && code.trim() !== "") onScanSuccess(code.trim());
         }
 
@@ -167,27 +174,52 @@
 fetch('/api/confirm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ item_code: decodedText, slot_code: expectedLoc }) // ĐÃ GỬI KÈM MÃ TỌA ĐỘ
+    body: JSON.stringify({ task_id: {{ task.id|tojson }}, item_code: decodedText, slot_code: expectedLoc }) // ĐÃ GỬI KÈM MÃ TỌA ĐỘ
 })
                     .then(response => response.json())
                     .then(data => {
                         if(data.status === "success") {
+                            if (typeof Swal === "undefined") { window.location.reload(); return; }
                             Swal.fire({
                                 icon: 'success', title: 'Hoàn tất 1 món!', text: data.message,
                                 timer: 1200, showConfirmButton: false
                             }).then(() => { window.location.reload(); });
                         } else {
-                            triggerError("Lỗi hệ thống khi cập nhật!");
+                            document.getElementById("body").classList.replace("bg-success","bg-light");
+                            triggerError(data.message || "Lỗi hệ thống khi cập nhật!");
                         }
-                    });
+                    }).catch(()=>{document.getElementById("body").classList.replace("bg-success","bg-light");triggerError("Mất kết nối. Hãy tải lại PDA để kiểm tra lệnh.");});
                 } else {
                     triggerError("SAI MÃ SẢN PHẨM!");
                 }
             }
         }
 
+        if (typeof Html5QrcodeScanner !== "undefined" && currentStep !== 0) {
         let html5QrcodeScanner = new Html5QrcodeScanner("reader", { fps: 10, qrbox: { width: 350, height: 350 }, aspectRatio: 1.0 }, false);
         html5QrcodeScanner.render(onScanSuccess);
+        }
+        const initialTask = {{ task|tojson }};
+        const taskKey = t => JSON.stringify([t.id,t.code,t.location,t.quantity,t.scanned_qty,t.task_type,t.ready]);
+        let syncing = false;
+        async function syncScanner(){
+            if(syncing || isProcessing || enteringManually || currentStep === 2 || document.hidden) return;
+            syncing = true;
+            const status = document.getElementById('scannerSync');
+            try {
+                const res=await fetch('/api/scanner/state',{cache:'no-store'});
+                if(!res.ok)throw Error('HTTP');
+                const t=await res.json();
+                if(!isProcessing && !enteringManually && currentStep!==2 && taskKey(t)!==taskKey(initialTask)){
+                    window.location.reload();return;
+                }
+                status.className='small text-end text-success mb-2';
+                status.textContent='● Đồng bộ '+new Date().toLocaleTimeString('vi-VN')+' · 5 giây';
+            } catch(e){status.className='small text-end text-danger mb-2';status.textContent='● Mất kết nối · Đang thử lại';}
+            finally {syncing=false;}
+        }
+        setInterval(syncScanner,5000);
+        document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncScanner();});
     </script>
 </body>
 </html>
